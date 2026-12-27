@@ -48,18 +48,11 @@ async fn main() -> anyhow::Result<()> {
     let config =
         AppConfig::load(&path).with_context(|| format!("Failed to load {}", path.display()))?;
     let state = Arc::new(AppState::new(path, config, webhook::client()?));
-    let interface = args
-        .interface
-        .as_deref()
-        .map(get_interface_index)
-        .transpose()?;
     let mut monitor = NetlinkMonitor::default();
     let monitor_loop = async {
         loop {
             if let Err(e) = monitor
-                .run(interface, |ip| {
-                    state.scheduler.lock().unwrap().observe(ip);
-                })
+                .run(args.interface.as_deref(), |status| state.observe(status))
                 .await
             {
                 let message = format!("Netlink monitor error: {e:#}. Retrying in 5s...");
@@ -99,11 +92,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-}
-
-fn get_interface_index(name: &str) -> anyhow::Result<u32> {
-    let path = format!("/sys/class/net/{}/ifindex", name);
-    let content = std::fs::read_to_string(&path)?;
-    let index = content.trim().parse()?;
-    Ok(index)
 }

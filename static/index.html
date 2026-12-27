@@ -1,416 +1,325 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PrefixDDNS Dashboard</title>
-    <link rel="stylesheet" href="/css/style.css?v=11" />
-    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <script type="module" src="/js/app.js?v=13"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>PrefixDDNS</title>
+    <link rel="stylesheet" href="/css/style.css?v=14" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg?v=14" />
+    <script type="module" src="/js/app.js?v=14"></script>
   </head>
   <body>
-    <div class="app-layout">
-      <!-- Top Navigation -->
-      <header class="top-nav">
-        <div class="container nav-container">
-          <div class="nav-brand">
-            <img src="/logo.svg" alt="Logo" class="logo-icon" />
-            <span>PrefixDDNS</span>
-          </div>
+    <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+      <symbol id="i-add" viewBox="0 0 24 24">
+        <path d="M5 12h14M12 5v14" />
+      </symbol>
+      <symbol id="i-save" viewBox="0 0 24 24">
+        <path
+          d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM7 3v6h9V3M7 21v-8h10v8"
+        />
+      </symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24">
+        <rect x="8" y="8" width="13" height="13" rx="2" />
+        <path d="M4 16a2 2 0 0 1-1-2V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 1" />
+      </symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24">
+        <path
+          d="m15 5 4 4M4 16 17 3a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20l-5 1z"
+        />
+      </symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24">
+        <path d="M3 7h3m6 0h9M3 17h9m6 0h3" />
+        <circle cx="9" cy="7" r="3" />
+        <circle cx="15" cy="17" r="3" />
+      </symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24">
+        <path d="m4 5 6 6-6 6m8 1h8" />
+      </symbol>
+      <symbol id="i-clear" viewBox="0 0 24 24">
+        <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 24 24">
+        <path d="m6 6 12 12M6 18 18 6" />
+      </symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24">
+        <path d="M8 5v14M16 5v14" stroke-width="3" />
+      </symbol>
+      <symbol id="i-play" viewBox="0 0 24 24">
+        <path d="m6 4 13 8-13 8z" />
+      </symbol>
+      <symbol id="i-link" viewBox="0 0 24 24">
+        <path d="M3 3h18v13H3zM7 21h10m-5-5v5" />
+      </symbol>
+    </svg>
+    <header class="topbar">
+      <div class="wrap toolbar">
+        <h1>
+          <img src="/logo.svg?v=14" width="30" height="30" alt="" />PrefixDDNS
+        </h1>
+        <div
+          id="connection"
+          class="connection"
+          role="status"
+          data-state="connecting"
+        >
+          <span id="connection-text">连接中</span>
+        </div>
+        <button
+          id="settings-btn"
+          class="quiet"
+          disabled
+          aria-label="运行设置"
+          title="运行设置"
+        >
+          <svg><use href="#i-settings" /></svg><span>设置</span>
+        </button>
+        <button id="global-save-btn" disabled>
+          <svg><use href="#i-save" /></svg><span>保存配置</span>
+        </button>
+      </div>
+    </header>
 
-          <div style="flex: 1"></div>
-
-          <!-- Global Save Button -->
-          <button class="btn btn-ghost btn-sm" id="global-save-btn" disabled>
-            <svg
-              width="16"
-              height="16"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
+    <main class="wrap">
+      <aside class="notice" id="config-notice" role="alert" hidden>
+        <span></span><button id="reload-btn">重新加载</button>
+      </aside>
+      <section class="network" aria-label="监听状态">
+        <div class="network-info">
+          <div class="network-title">当前 IPv6 前缀</div>
+          <div class="prefix-line">
+            <strong id="prefix">等待读取</strong>
+            <button
+              id="copy-prefix"
+              class="icon-button"
+              title="复制前缀"
+              aria-label="复制前缀"
+              hidden
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4"
-              />
-            </svg>
-            Save Config
+              <svg><use href="#i-copy" /></svg>
+            </button>
+          </div>
+          <div class="origin">
+            <span class="interface"
+              ><svg><use href="#i-link" /></svg
+              ><span id="interface">—</span></span
+            >
+            <span id="address">—</span>
+          </div>
+        </div>
+        <figure class="address-map" aria-label="IPv6 地址的二进制表示">
+          <div id="bitfield" aria-hidden="true"></div>
+          <figcaption>
+            <span>网络前缀 <b>64 bit</b></span
+            ><span>接口标识 <b>64 bit</b></span>
+          </figcaption>
+        </figure>
+      </section>
+
+      <section class="tasks" aria-labelledby="task-title">
+        <div class="section-head">
+          <h2 id="task-title">更新任务</h2>
+          <span id="task-count"></span>
+          <button id="add-task-btn" class="primary" disabled>
+            <svg><use href="#i-add" /></svg>新增任务
           </button>
         </div>
-      </header>
-
-      <!-- Main Content -->
-      <main class="main-content">
-        <div class="container content-scroll">
-          <!-- Settings Section (Compact) -->
-          <div class="card mb-6">
-            <div class="card-body py-3 flex items-center gap-6 flex-wrap">
-              <div class="flex items-center gap-2">
-                <label class="form-label mb-0 whitespace-nowrap text-muted"
-                  >Log Limit:</label
-                >
-                <input
-                  type="number"
-                  id="setting-log-limit"
-                  min="0"
-                  class="form-input form-input-sm"
-                  style="width: 80px"
-                  value="100"
-                />
-              </div>
-              <div class="flex items-center gap-2">
-                <label
-                  class="flex items-center gap-2 cursor-pointer select-none"
-                >
-                  <input
-                    type="checkbox"
-                    id="setting-run-on-startup"
-                    class="form-checkbox"
-                  />
-                  <span class="text-sm font-medium">Run on Startup</span>
-                </label>
-              </div>
-            </div>
+        <div class="task-table">
+          <div class="task-row table-head" aria-hidden="true">
+            <span>任务名称</span><span>IPv6 后缀</span><span>Webhook</span>
+            <span>API 触发</span><span>自动更新</span><span></span>
           </div>
-
-          <!-- Tasks Section -->
-          <div class="mb-6">
-            <div class="flex justify-between items-center mb-3">
-              <h3 class="text-lg font-bold m-0 text-main">Tasks</h3>
-              <div class="flex gap-2">
-                <select
-                  id="template-selector"
-                  class="form-select form-select-sm text-sm py-1"
-                  style="width: auto"
-                >
-                  <!-- Options populated by JS -->
-                </select>
-                <button
-                  class="btn btn-sm btn-primary"
-                  id="add-task-btn"
-                  disabled
-                >
-                  <svg
-                    width="14"
-                    height="14"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M12 4v16m8-8H4"
-                    />
-                  </svg>
-                  Add Task
-                </button>
-              </div>
-            </div>
-
-            <div id="tasks-list" class="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <!-- Task Items (Summary Cards) -->
-            </div>
-
-            <div
-              id="no-tasks-msg"
-              class="text-center text-muted p-8 bg-card rounded border border-dashed"
-              style="display: none"
-            >
-              <div class="mb-2">No tasks configured</div>
-              <button
-                class="btn btn-sm btn-outline"
-                onclick="document.getElementById('add-task-btn').click()"
-              >
-                Create your first task
-              </button>
-            </div>
+          <div id="tasks-list"></div>
+          <div id="no-tasks-msg" class="empty" hidden>
+            暂无任务。点击「新增任务」选择 DNS 服务或自定义 Webhook。
           </div>
+        </div>
+      </section>
 
-          <!-- Live Logs Section -->
-          <div
-            class="card flex-1 flex flex-col shadow-md"
-            style="min-height: 400px"
+      <section class="console" aria-labelledby="log-title">
+        <div class="log-bar">
+          <h2 id="log-title">
+            <svg><use href="#i-terminal" /></svg>运行日志
+          </h2>
+          <span id="log-count">0</span>
+          <select id="log-filter" aria-label="日志级别">
+            <option value="all">全部级别</option>
+            <option value="error">错误</option>
+            <option value="success">成功</option>
+            <option value="info">信息</option>
+            <option value="debug">调试</option>
+          </select>
+          <button
+            id="pause-btn"
+            aria-pressed="false"
+            aria-label="暂停滚动"
+            title="暂停滚动"
           >
-            <div
-              class="card-header py-2 min-h-0 flex justify-between items-center bg-gray-50"
-            >
-              <div class="flex items-center gap-3">
-                <h3
-                  class="card-title text-sm font-semibold uppercase tracking-wider text-muted"
-                >
-                  Live Logs
-                </h3>
-                <!-- Connection Status -->
-                <div
-                  class="status-indicator flex items-center gap-2"
-                  title="Connection Status"
-                >
-                  <div class="status-dot" id="connection-dot"></div>
-                  <span class="text-xs text-muted" id="connection-text"
-                    >Connecting...</span
-                  >
-                </div>
-              </div>
-              <div class="flex gap-2 items-center">
-                <span class="text-muted text-xs" id="log-count">0 logs</span>
-                <button
-                  class="btn btn-sm btn-ghost py-0 text-xs"
-                  id="clear-logs-btn"
-                >
-                  Clear
-                </button>
-              </div>
-            </div>
-            <div class="card-body p-0 flex-1 relative bg-black">
-              <div class="logs-container absolute inset-0" id="logs-output">
-                <!-- Logs inserted here -->
-              </div>
-            </div>
-          </div>
+            <svg><use href="#i-pause" /></svg><span>暂停</span>
+          </button>
+          <button
+            id="clear-logs-btn"
+            title="清空当前视图"
+            aria-label="清空当前日志视图"
+          >
+            <svg><use href="#i-clear" /></svg><span>清空</span>
+          </button>
         </div>
-      </main>
-    </div>
+        <div
+          id="logs-output"
+          tabindex="0"
+          role="log"
+          aria-label="运行日志"
+        ></div>
+        <div id="empty-log" hidden>暂无日志</div>
+      </section>
+    </main>
 
-    <!-- Edit Task Modal -->
-    <div id="task-modal" class="modal-overlay" style="display: none">
-      <div class="modal-container">
-        <div class="modal-header">
-          <h3 class="modal-title">Edit Task Details</h3>
-          <!-- Close X removed -->
-        </div>
-        <div class="modal-body">
-          <div class="flex flex-col gap-4">
-            <!-- Top Row: Name & Suffix -->
-            <div class="flex gap-4 items-end">
-              <div class="form-group mb-0 flex-1">
-                <label
-                  class="form-label text-xs uppercase tracking-wide text-muted"
-                  >Task Name</label
-                >
-                <input
-                  type="text"
-                  id="modal-task-name"
-                  class="form-input font-medium"
-                  placeholder="My DNS Task"
-                />
-              </div>
-              <div class="form-group mb-0 w-40">
-                <label
-                  class="form-label text-xs uppercase tracking-wide text-muted"
-                  >IPv6 Suffix</label
-                >
-                <input
-                  type="text"
-                  id="modal-task-suffix"
-                  class="form-input font-mono"
-                  placeholder="::1"
-                />
-              </div>
-            </div>
-
-            <!-- Second Row: Method & URL -->
-            <div class="flex gap-4 items-end">
-              <div class="form-group mb-0 w-24 shrink-0">
-                <label
-                  class="form-label text-xs uppercase tracking-wide text-muted"
-                  >Method</label
-                >
-                <select
-                  id="modal-task-method"
-                  class="form-select font-mono text-xs"
-                >
-                  <option value="GET">GET</option>
-                  <option value="POST">POST</option>
-                  <option value="PUT">PUT</option>
-                  <option value="PATCH">PATCH</option>
-                </select>
-              </div>
-              <div class="form-group mb-0 flex-1">
-                <label
-                  class="form-label text-xs uppercase tracking-wide text-muted"
-                  >Webhook URL</label
-                >
-                <input
-                  type="text"
-                  id="modal-task-url"
-                  class="form-input font-mono text-xs"
-                  placeholder="https://api.example.com/..."
-                />
-              </div>
-            </div>
-
-            <label
-              class="form-label text-xs uppercase tracking-wide text-muted"
-            >
-              Retry temporary failures on automatic updates
-              <select id="modal-task-retry" class="form-select">
-                <option value="default">Default (GET and PUT only)</option>
-                <option value="true">On — safe to repeat this request</option>
-                <option value="false">Off</option>
-              </select>
-            </label>
-
-            <!-- Headers & Body -->
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 h-full">
-              <div class="form-group mb-0 flex flex-col">
-                <label
-                  class="form-label text-xs uppercase tracking-wide text-muted"
-                  >Headers (Key:Value)</label
-                >
-                <textarea
-                  id="modal-task-headers"
-                  class="form-textarea font-mono text-xs flex-1"
-                  rows="5"
-                  placeholder="Authorization: Bearer token"
-                ></textarea>
-              </div>
-
-              <div class="form-group mb-0 flex flex-col">
-                <label
-                  class="form-label text-xs uppercase tracking-wide text-muted"
-                  >Body (JSON)</label
-                >
-                <textarea
-                  id="modal-task-body"
-                  class="form-textarea font-mono text-xs flex-1"
-                  rows="5"
-                  placeholder="{ 'content': '{{combined_ip}}' }"
-                ></textarea>
-              </div>
-            </div>
-          </div>
-
-          <!-- API Preview Removed -->
-        </div>
-        <div class="modal-footer flex justify-between items-center bg-gray-50">
-          <div class="flex gap-2">
-            <button class="btn btn-sm btn-outline" id="modal-test-btn">
-              <svg
-                width="14"
-                height="14"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                class="mr-1"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"
-                />
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                />
-              </svg>
-              Test Run…
-            </button>
-            <button
-              class="btn btn-sm btn-ghost text-danger hover:bg-red-50"
-              id="modal-delete-btn"
-            >
-              Delete
-            </button>
-          </div>
-          <div class="flex gap-2">
-            <button
-              class="btn btn-sm btn-outline"
-              id="modal-copy-btn"
-              title="Duplicate Task"
-            >
-              <svg
-                width="14"
-                height="14"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-                class="mr-1"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                />
-              </svg>
-              Copy
-            </button>
-            <!-- Unified Done Button -->
-            <button class="btn btn-primary px-6" id="modal-save-btn">
-              Done
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div id="toast-container"></div>
-
-    <!-- Task Item Template -->
     <template id="task-item-template">
-      <div
-        class="task-card group relative bg-card border rounded-lg transition-all duration-200 border-l-4 p-3 hover:shadow-sm cursor-pointer"
-      >
-        <div class="flex justify-between items-center">
-          <div
-            class="flex items-center gap-3 overflow-hidden flex-1 mr-2 pointer-events-none"
-          >
-            <!-- Status Icon -->
-            <div
-              class="task-icon-container w-8 h-8 rounded-full flex items-center justify-center bg-gray-50 text-gray-400 shrink-0"
-            >
-              <svg
-                class="w-4 h-4"
-                fill="none"
-                viewBox="0 0 24 24"
-                stroke="currentColor"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M13 10V3L4 14h7v7l9-11h-7z"
-                />
-              </svg>
-            </div>
-
-            <h4
-              class="task-name font-bold text-main truncate text-lg leading-none m-0"
-            >
-              Task Name
-            </h4>
-          </div>
-
-          <div
-            class="flex items-center gap-3 shrink-0"
-            onclick="event.stopPropagation()"
-          >
-            <!-- API Trigger Checkbox -->
-            <div class="flex items-center gap-1.5" title="Allow API Trigger">
-              <input
-                type="checkbox"
-                class="api-checkbox task-api-toggle"
-                style="width: 1rem; height: 1rem"
-              />
-            </div>
-
-            <!-- Enabled Toggle -->
-            <div class="flex items-center gap-1.5" title="Enable Task">
-              <label class="toggle-switch-lg" style="transform: scale(0.8)">
-                <input type="checkbox" class="task-enable-toggle" />
-                <span class="slider"></span>
-              </label>
-            </div>
-          </div>
+      <div class="task-row task-card">
+        <button class="task-name"></button>
+        <code class="suffix"></code>
+        <div class="endpoint">
+          <span class="method"></span><span class="host"></span>
         </div>
+        <label class="api-control"
+          ><input type="checkbox" class="task-api-toggle" /><span
+            >API 触发</span
+          ></label
+        >
+        <label class="auto-control"
+          ><span>自动更新</span
+          ><input type="checkbox" role="switch" class="task-enable-toggle"
+        /></label>
+        <button class="icon-button edit-btn" title="编辑任务">
+          <svg><use href="#i-edit" /></svg>
+        </button>
       </div>
     </template>
+
+    <dialog id="settings-modal" aria-labelledby="settings-title">
+      <form id="settings-form">
+        <div class="dialog-head">
+          <h2 id="settings-title">运行设置</h2>
+          <button type="button" class="icon-button close" aria-label="关闭">
+            <svg><use href="#i-close" /></svg>
+          </button>
+        </div>
+        <div class="dialog-content">
+          <label
+            >日志保留条数<input
+              type="number"
+              id="setting-log-limit"
+              min="0"
+              max="9007199254740991"
+              value="100"
+              required
+          /></label>
+          <label class="check"
+            ><input
+              type="checkbox"
+              id="setting-run-on-startup"
+            />启动时用当前前缀执行一次已启用的任务</label
+          >
+        </div>
+        <div class="dialog-foot">
+          <small>保存配置后生效</small>
+          <button type="button" class="close">取消</button>
+          <button type="submit" class="primary">完成</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="task-modal" aria-labelledby="task-modal-title">
+      <form id="task-form">
+        <div class="dialog-head">
+          <h2 id="task-modal-title">新增任务</h2>
+          <button type="button" class="icon-button close" aria-label="关闭">
+            <svg><use href="#i-close" /></svg>
+          </button>
+        </div>
+        <div class="dialog-content">
+          <label id="template-label"
+            >从模板创建<select id="template-selector"></select
+          ></label>
+          <div class="fields">
+            <label
+              >任务名称<input
+                id="modal-task-name"
+                required
+                autocomplete="off"
+                placeholder="例如 家庭 NAS"
+            /></label>
+            <label
+              >IPv6 后缀<input
+                id="modal-task-suffix"
+                required
+                placeholder="::1"
+                spellcheck="false"
+                class="mono"
+            /></label>
+          </div>
+          <div class="fields request">
+            <label
+              >方法<select id="modal-task-method">
+                <option>GET</option>
+                <option>PUT</option>
+                <option>PATCH</option>
+                <option>POST</option>
+              </select></label
+            >
+            <label
+              >Webhook URL<input
+                id="modal-task-url"
+                required
+                autocomplete="off"
+                spellcheck="false"
+                class="mono"
+                placeholder="https://example.org/update"
+            /></label>
+          </div>
+          <label
+            >请求头<textarea
+              id="modal-task-headers"
+              spellcheck="false"
+              rows="3"
+              placeholder="Content-Type: application/json"
+            ></textarea>
+          </label>
+          <label
+            >请求正文<textarea
+              id="modal-task-body"
+              spellcheck="false"
+              rows="4"
+              placeholder='{"ip":"{{combined_ip}}"}'
+            ></textarea>
+          </label>
+          <label
+            >自动更新失败时重试
+            <select id="modal-task-retry">
+              <option value="default">默认（仅 GET 和 PUT）</option>
+              <option value="true">开启（确认请求可安全重复）</option>
+              <option value="false">关闭</option>
+            </select>
+          </label>
+          <small>保存配置后，已启用的新增或修改任务会同步当前地址。</small>
+          <p role="alert" id="task-error" hidden></p>
+        </div>
+        <div class="dialog-foot">
+          <button type="button" id="modal-test-btn">
+            <svg><use href="#i-play" /></svg>测试
+          </button>
+          <button type="button" id="modal-copy-btn" class="quiet">复制</button>
+          <button type="button" id="modal-delete-btn" class="quiet danger">
+            删除
+          </button>
+          <button type="button" class="close">取消</button>
+          <button type="submit" id="modal-save-btn" class="primary">
+            完成
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast-container" role="status"></div>
   </body>
 </html>

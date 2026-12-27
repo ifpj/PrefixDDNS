@@ -5,7 +5,7 @@ use reqwest::Client;
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex};
 
 #[derive(Clone)]
@@ -17,7 +17,44 @@ struct Job {
 
 // The gate serializes automatic and manual requests for a single task. No
 // configuration or scheduler lock is held while waiting for a remote server.
-pub type Gate = Arc<Mutex<Option<(Ipv6Addr, Task)>>>;
+pub type Gate = Arc<Mutex<Option<Delivery>>>;
+
+pub struct Delivery {
+    ip: Ipv6Addr,
+    task: Task,
+    manual: bool,
+}
+
+impl Delivery {
+    pub fn manual(ip: Ipv6Addr, task: Task) -> Self {
+        Self {
+            ip,
+            task,
+            manual: true,
+        }
+    }
+
+    fn covers(&self, job: &Job, retry: bool) -> bool {
+        // A manual success can settle an outstanding retry, but should not
+        // suppress a future prefix change or the first run after enabling.
+        if self.manual && !retry {
+            return false;
+        }
+        if !self.task.same_destination(&job.task) || prefix(self.ip) != prefix(job.ip) {
+            return false;
+        }
+        let uses = |token: &str| {
+            job.task.webhook_url.contains(token)
+                || job
+                    .task
+                    .webhook_body
+                    .as_deref()
+                    .is_some_and(|body| body.contains(token))
+        };
+        // The same /64 can still produce a different URL or body.
+        !(self.manual && uses("{{input_ip}}")) && (self.ip == job.ip || !uses("{{original_ip}}"))
+    }
+}
 
 struct Worker {
     desired: watch::Sender<Option<Job>>,
@@ -26,6 +63,7 @@ struct Worker {
 
 pub struct Scheduler {
     config: AppConfig,
+    revision: u128,
     workers: HashMap<String, Worker>,
     initialized: bool,
     ip: Option<Ipv6Addr>,
@@ -37,6 +75,11 @@ impl Scheduler {
     pub fn new(config: AppConfig, client: Client, logs: Logs) -> Self {
         let mut scheduler = Self {
             config: AppConfig::default(),
+            // A page kept open across a restart must not reuse an old revision.
+            revision: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
             workers: HashMap::new(),
             initialized: false,
             ip: None,
@@ -49,6 +92,10 @@ impl Scheduler {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub fn revision(&self) -> u128 {
+        self.revision
     }
 
     pub fn gate(&self, id: &str) -> Option<Gate> {
@@ -106,6 +153,7 @@ impl Scheduler {
         self.workers = workers;
         self.logs.set_limit(config.log_limit);
         self.config = config;
+        self.revision += 1;
     }
 
     pub fn observe(&mut self, ip: Option<Ipv6Addr>) {
@@ -115,6 +163,18 @@ impl Scheduler {
         self.ip = ip;
         if !initial && previous.map(prefix) == ip.map(prefix) {
             if let Some(ip) = ip {
+                if previous != Some(ip) {
+                    // Refresh queued work without starting a new delivery or
+                    // resetting a retry timer when only the host bits changed.
+                    for worker in self.workers.values() {
+                        worker.desired.send_if_modified(|pending| {
+                            if let Some(job) = pending {
+                                job.ip = ip;
+                            }
+                            false
+                        });
+                    }
+                }
                 if std::env::var_os("DEBUG_DUPLICATE").is_some() {
                     self.logs.push(
                         "Netlink",
@@ -219,17 +279,20 @@ async fn run_worker(mut rx: watch::Receiver<Option<Job>>, gate: Gate, client: Cl
         if previous_delay > 0 && !job.task.retries_enabled() {
             continue;
         }
-        let target = prefix(job.ip);
         if success
             .as_ref()
-            .is_some_and(|(ip, task)| *ip == target && task.same_destination(&job.task))
+            .is_some_and(|delivered| delivered.covers(&job, previous_delay > 0))
         {
             continue;
         }
         *success = None;
         match execute(&client, &logs, &job.task, job.ip, job.source, false).await {
             Ok(_) => {
-                *success = Some((target, job.task));
+                *success = Some(Delivery {
+                    ip: job.ip,
+                    task: job.task,
+                    manual: false,
+                });
             }
             Err(e)
                 if e.transient

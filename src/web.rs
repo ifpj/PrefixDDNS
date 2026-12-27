@@ -1,10 +1,11 @@
 use crate::config::{AppConfig, Task};
 use crate::logging::Logs;
+use crate::netlink::NetworkStatus;
 use crate::scheduler::{self, Scheduler};
 use crate::webhook;
 use axum::{
     extract::{Json, Request, State},
-    http::{header, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
     response::{
         sse::{Event, Sse},
@@ -20,8 +21,8 @@ use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 #[derive(RustEmbed)]
 #[folder = "static/"]
@@ -33,6 +34,7 @@ pub struct AppState {
     client: reqwest::Client,
     config_path: PathBuf,
     saving: Mutex<()>,
+    network: watch::Sender<NetworkStatus>,
 }
 
 impl AppState {
@@ -45,14 +47,38 @@ impl AppState {
             client,
             config_path,
             saving: Mutex::new(()),
+            network: watch::Sender::default(),
         }
     }
 
-    fn save(&self, config: AppConfig) -> anyhow::Result<()> {
+    pub fn observe(&self, status: NetworkStatus) {
+        self.scheduler.lock().unwrap().observe(status.address);
+        self.network.send_if_modified(|current| {
+            if *current == status {
+                return false;
+            }
+            *current = status;
+            true
+        });
+    }
+
+    fn save(
+        &self,
+        config: AppConfig,
+        expected: Option<HeaderValue>,
+    ) -> anyhow::Result<Option<HeaderValue>> {
         let _writer = self.saving.lock().unwrap();
+        // Check inside the same writer lock as the atomic disk replacement.
+        if let Some(expected) = expected {
+            let current = etag(self.scheduler.lock().unwrap().revision());
+            if expected != current && expected != "*" {
+                return Ok(None);
+            }
+        }
         config.persist(&self.config_path)?;
-        self.scheduler.lock().unwrap().configure(config);
-        Ok(())
+        let mut scheduler = self.scheduler.lock().unwrap();
+        scheduler.configure(config);
+        Ok(Some(etag(scheduler.revision())))
     }
 }
 
@@ -152,36 +178,62 @@ async fn sse_handler(
     State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
     let (history, mut rx) = state.logs.subscribe();
+    let mut network = state.network.subscribe();
     let stream = async_stream::stream! {
+        let initial = network.borrow_and_update().clone();
+        yield Event::default().event("network").json_data(initial);
         for log in history {
             if let Ok(event) = Event::default().json_data(log) {
                 yield Ok(event);
             }
         }
         // Reconnect and replay the bounded history if the client fell behind.
-        while let Ok(log) = rx.recv().await {
-            if let Ok(event) = Event::default().json_data(log) {
-                yield Ok(event);
+        loop {
+            tokio::select! {
+                result = network.changed() => {
+                    if result.is_err() { break; }
+                    let status = network.borrow_and_update().clone();
+                    yield Event::default().event("network").json_data(status);
+                }
+                result = rx.recv() => match result {
+                    Ok(log) => yield Event::default().json_data(log),
+                    Err(_) => break,
+                },
             }
         }
     };
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-async fn get_config(State(state): State<Arc<AppState>>) -> Json<AppConfig> {
-    Json(state.scheduler.lock().unwrap().config().clone())
+fn etag(revision: u128) -> HeaderValue {
+    format!("\"{revision:x}\"").parse().unwrap()
+}
+
+async fn get_config(State(state): State<Arc<AppState>>) -> (HeaderMap, Json<AppConfig>) {
+    let scheduler = state.scheduler.lock().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ETAG, etag(scheduler.revision()));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (headers, Json(scheduler.config().clone()))
 }
 
 async fn update_config(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(config): Json<AppConfig>,
 ) -> Response {
     if let Err(e) = config.validate() {
         return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
     }
     // Finish the disk commit and publication together even if HTTP disconnects.
-    match tokio::task::spawn_blocking(move || state.save(config)).await {
-        Ok(Ok(())) => "Config updated".into_response(),
+    let expected = headers.get(header::IF_MATCH).cloned();
+    match tokio::task::spawn_blocking(move || state.save(config, expected)).await {
+        Ok(Ok(Some(tag))) => ([(header::ETAG, tag)], "Config updated").into_response(),
+        Ok(Ok(None)) => (
+            StatusCode::PRECONDITION_FAILED,
+            "Configuration changed. Reload before saving.",
+        )
+            .into_response(),
         error => {
             eprintln!("Failed to save configuration: {error:?}");
             (
@@ -309,7 +361,10 @@ async fn trigger_task_handler(
     }
     *last_success = None;
     match scheduler::execute(&state.client, &state.logs, &task, ip, "API", true).await {
-        Ok(_) => Json(ApiResponse::<()>::success("Webhook triggered", None)).into_response(),
+        Ok(_) => {
+            *last_success = Some(scheduler::Delivery::manual(ip, task));
+            Json(ApiResponse::<()>::success("Webhook triggered", None)).into_response()
+        }
         Err(e) => error(
             StatusCode::BAD_GATEWAY,
             &format!("Webhook failed: {}", e.message),

@@ -62,16 +62,16 @@ async fn failed_save_does_not_publish_or_report_success() {
         log_limit: 2,
         ..Default::default()
     };
-    let response = update_config(State(state.clone()), Json(config)).await;
+    let response = update_config(State(state.clone()), HeaderMap::new(), Json(config)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(get_config(State(state)).await.log_limit, 100);
+    assert_eq!(get_config(State(state)).await.1.log_limit, 100);
 }
 
 #[tokio::test]
 async fn preview_has_no_side_effects_and_test_errors_are_not_successes() {
     let dir = tempfile::tempdir().unwrap();
     let (state, mut rx) = setup(dir.path().join("config.json")).await;
-    let task = get_config(State(state.clone())).await.tasks[0].clone();
+    let task = get_config(State(state.clone())).await.1.tasks[0].clone();
     let mut req = TestWebhookRequest {
         task,
         fake_ip: "2001:db8::1234".parse().unwrap(),
@@ -151,11 +151,11 @@ async fn slow_manual_request_allows_save_and_serializes_following_change() {
         }),
     ));
     let (_, reply) = next(&mut rx).await;
-    let mut config = get_config(State(state.clone())).await.0;
+    let (_, Json(mut config)) = get_config(State(state.clone())).await;
     config.tasks[0].suffix = "::42".into();
     let save = timeout(
         Duration::from_secs(1),
-        update_config(State(state.clone()), Json(config)),
+        update_config(State(state.clone()), HeaderMap::new(), Json(config)),
     )
     .await
     .unwrap();
@@ -166,5 +166,97 @@ async fn slow_manual_request_allows_save_and_serializes_following_change() {
     assert_eq!(trigger.await.unwrap().status(), StatusCode::OK);
     let (body, reply) = next(&mut rx).await;
     assert_eq!(body, "2001:db8:a::/64 2001:db8:a::42");
+    reply.send(StatusCode::OK).unwrap();
+}
+
+#[tokio::test]
+async fn stale_saves_do_not_replace_disk_or_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let (state, _) = setup(path.clone()).await;
+    let (headers, Json(config)) = get_config(State(state.clone())).await;
+    let mut condition = HeaderMap::new();
+    condition.insert(header::IF_MATCH, headers[header::ETAG].clone());
+    let mut edited = config.clone();
+    edited.log_limit = 23;
+    let first = update_config(State(state.clone()), condition.clone(), Json(edited)).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let tag = &first.headers()[header::ETAG];
+    assert_ne!(tag, headers[header::ETAG]);
+    let stale = update_config(State(state.clone()), condition, Json(config)).await;
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+    let (current, Json(config)) = get_config(State(state)).await;
+    assert_eq!(current[header::ETAG], tag);
+    assert_eq!(config.log_limit, 23);
+    assert_eq!(AppConfig::load(&path).unwrap().log_limit, 23);
+}
+
+#[tokio::test]
+async fn retry_uses_current_host_address_without_triggering_on_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut rx) = setup(dir.path().join("config.json")).await;
+    let (_, Json(mut config)) = get_config(State(state.clone())).await;
+    config.tasks[0].webhook_body = Some("{{original_ip}}".into());
+    state.scheduler.lock().unwrap().configure(config);
+    state.scheduler.lock().unwrap().observe(None);
+    observe(&state, "2001:db8::11");
+    let (first, reply) = next(&mut rx).await;
+    assert_eq!(first, "2001:db8::11");
+    reply.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+    observe(&state, "2001:db8::22");
+    expect_idle(&mut rx).await;
+    let (second, reply) = next(&mut rx).await;
+    assert_eq!(second, "2001:db8::22");
+    reply.send(StatusCode::OK).unwrap();
+    observe(&state, "2001:db8::33");
+    expect_idle(&mut rx).await;
+}
+
+#[tokio::test]
+async fn manual_success_satisfies_matching_retry_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut rx) = setup(dir.path().join("config.json")).await;
+    state.scheduler.lock().unwrap().observe(None);
+    observe(&state, "2001:db8::11");
+    let (first, reply) = next(&mut rx).await;
+    reply.send(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+    let manual = tokio::spawn(trigger_task_handler(
+        State(state.clone()),
+        axum::extract::Path("test".into()),
+        Json(TriggerRequest {
+            ip: "2001:db8::11".into(),
+        }),
+    ));
+    let (second, reply) = next(&mut rx).await;
+    assert_eq!(first, second);
+    reply.send(StatusCode::OK).unwrap();
+    assert_eq!(manual.await.unwrap().status(), StatusCode::OK);
+    assert!(timeout(Duration::from_millis(2300), rx.recv())
+        .await
+        .is_err());
+    observe(&state, "2001:db8:1::11");
+    let (changed, reply) = next(&mut rx).await;
+    assert_ne!(changed, first);
+    reply.send(StatusCode::OK).unwrap();
+}
+
+#[tokio::test]
+async fn manual_success_does_not_skip_a_later_first_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut rx) = setup(dir.path().join("config.json")).await;
+    state.scheduler.lock().unwrap().observe(None);
+    let manual = tokio::spawn(trigger_task_handler(
+        State(state.clone()),
+        axum::extract::Path("test".into()),
+        Json(TriggerRequest {
+            ip: "2001:db8::11".into(),
+        }),
+    ));
+    let (first, reply) = next(&mut rx).await;
+    reply.send(StatusCode::OK).unwrap();
+    assert_eq!(manual.await.unwrap().status(), StatusCode::OK);
+    observe(&state, "2001:db8::11");
+    let (automatic, reply) = next(&mut rx).await;
+    assert_eq!(automatic, first);
     reply.send(StatusCode::OK).unwrap();
 }

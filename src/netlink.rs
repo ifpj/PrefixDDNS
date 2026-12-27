@@ -3,11 +3,21 @@ use anyhow::Result;
 use futures::{FutureExt, TryStreamExt};
 use netlink_packet_route::{
     address::{AddressAttribute, AddressHeaderFlag, AddressMessage},
+    link::LinkAttribute,
     AddressFamily,
 };
 use netlink_sys::{AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket};
-use std::collections::HashSet;
+use rtnetlink::constants::{RTMGRP_IPV6_IFADDR, RTMGRP_LINK};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+pub struct NetworkStatus {
+    pub interface: Option<String>,
+    pub address: Option<Ipv6Addr>,
+    pub prefix: Option<Ipv6Addr>,
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Address {
@@ -79,9 +89,38 @@ impl NetlinkMonitor {
         best.map(|addr| addr.ip)
     }
 
-    async fn snapshot(interface: Option<u32>) -> Result<Vec<Address>> {
+    async fn snapshot(&mut self, name: Option<&str>) -> Result<NetworkStatus> {
         let (connection, handle, _) = rtnetlink::new_connection()?;
         tokio::spawn(connection);
+
+        // A dial-up or tunnel interface can return under a different index.
+        // Resolve names for each snapshot, even after a listener reconnect.
+        let mut links = handle.link().get().execute();
+        let mut names = HashMap::new();
+        while let Some(link) = links.try_next().await? {
+            for attr in link.attributes {
+                if let LinkAttribute::IfName(ifname) = attr {
+                    names.insert(link.header.index, ifname);
+                    break;
+                }
+            }
+        }
+        let interface = match name {
+            None => None,
+            Some(name) => {
+                let Some(index) = names
+                    .iter()
+                    .find_map(|(idx, n)| (n == name).then_some(*idx))
+                else {
+                    self.select(&[]);
+                    return Ok(NetworkStatus {
+                        interface: Some(name.to_owned()),
+                        ..Default::default()
+                    });
+                };
+                Some(index)
+            }
+        };
         let mut stream = handle.address().get().execute();
         let mut addresses = Vec::new();
         while let Some(msg) = stream.try_next().await? {
@@ -89,21 +128,30 @@ impl NetlinkMonitor {
                 addresses.push(addr);
             }
         }
-        Ok(addresses)
+        let address = self.select(&addresses);
+        let interface = self
+            .selected
+            .and_then(|(idx, _)| names.remove(&idx))
+            .or_else(|| name.map(str::to_owned));
+        Ok(NetworkStatus {
+            interface,
+            address,
+            prefix: address.map(prefix),
+        })
     }
 
     pub async fn run(
         &mut self,
-        interface: Option<u32>,
-        mut observe: impl FnMut(Option<Ipv6Addr>),
+        interface: Option<&str>,
+        mut observe: impl FnMut(NetworkStatus),
     ) -> Result<()> {
         let mut socket = TokioSocket::new(0)?;
-        // Subscribe to RTMGRP_IPV6_IFADDR before the first snapshot so changes
-        // concurrent with the dump will cause another reconciliation.
-        socket.socket_mut().bind(&SocketAddr::new(0, 0x100))?;
+        // A rename can move an existing address into or out of the filter.
+        socket
+            .socket_mut()
+            .bind(&SocketAddr::new(0, RTMGRP_LINK | RTMGRP_IPV6_IFADDR))?;
         loop {
-            let addresses = Self::snapshot(interface).await?;
-            observe(self.select(&addresses));
+            observe(self.snapshot(interface).await?);
 
             // Notifications are invalidations, including removals and flag changes.
             // Drain a bounded burst before reading the latest state from the kernel.
@@ -174,5 +222,15 @@ mod tests {
             msg.header.flags = vec![flag];
             assert!(Address::extract(msg.clone(), None).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn missing_named_interface_never_falls_back_to_another_link() {
+        let mut monitor = NetlinkMonitor::default();
+        let name = "missing-interface";
+        let snapshot = monitor.snapshot(Some(name)).await.unwrap();
+        assert_eq!(snapshot.interface.as_deref(), Some(name));
+        assert_eq!(snapshot.address, None);
+        assert_eq!(snapshot.prefix, None);
     }
 }
