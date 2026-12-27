@@ -162,8 +162,7 @@ const App = {
     if (this.state.isDirty) return;
     this.state.isDirty = true;
     const btn = document.getElementById("global-save-btn");
-    btn.classList.add("btn-warning");
-    btn.classList.remove("btn-primary");
+    btn.classList.replace("btn-ghost", "btn-warning");
     // Add indicator text without removing icon
     if (!btn.querySelector(".unsaved-indicator")) {
       const span = document.createElement("span");
@@ -185,8 +184,7 @@ const App = {
   markClean() {
     this.state.isDirty = false;
     const btn = document.getElementById("global-save-btn");
-    btn.classList.remove("btn-warning");
-    btn.classList.add("btn-primary");
+    btn.classList.replace("btn-warning", "btn-ghost");
     const indicator = btn.querySelector(".unsaved-indicator");
     if (indicator) indicator.remove();
 
