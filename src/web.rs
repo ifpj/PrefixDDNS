@@ -1,5 +1,7 @@
-use crate::config::{AppConfig, ConfigManager, Task};
-use crate::logging::{log_to_web, LogEntry};
+use crate::config::{AppConfig, Task};
+use crate::logging::Logs;
+use crate::scheduler::{self, Scheduler};
+use crate::webhook;
 use axum::{
     extract::{Json, Request, State},
     http::{header, StatusCode, Uri},
@@ -17,25 +19,44 @@ use futures::stream::Stream;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
-use std::str::FromStr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::sync::Mutex;
 
 #[derive(RustEmbed)]
 #[folder = "static/"]
 struct Assets;
 
-use std::collections::VecDeque;
-use tokio::sync::RwLock;
-
-#[derive(Clone)]
 pub struct AppState {
-    pub config_manager: ConfigManager,
-    pub log_tx: broadcast::Sender<LogEntry>,
-    pub recent_logs: Arc<RwLock<VecDeque<LogEntry>>>,
+    pub scheduler: Mutex<Scheduler>,
+    pub logs: Logs,
+    client: reqwest::Client,
+    config_path: PathBuf,
+    saving: Mutex<()>,
 }
 
-pub async fn start_server(state: AppState, port: u16) {
+impl AppState {
+    pub fn new(config_path: PathBuf, config: AppConfig, client: reqwest::Client) -> Self {
+        let logs = Logs::new(config.log_limit);
+        let scheduler = Mutex::new(Scheduler::new(config, client.clone(), logs.clone()));
+        Self {
+            scheduler,
+            logs,
+            client,
+            config_path,
+            saving: Mutex::new(()),
+        }
+    }
+
+    fn save(&self, config: AppConfig) -> anyhow::Result<()> {
+        let _writer = self.saving.lock().unwrap();
+        config.persist(&self.config_path)?;
+        self.scheduler.lock().unwrap().configure(config);
+        Ok(())
+    }
+}
+
+pub async fn start_server(state: Arc<AppState>, port: u16) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/events", get(sse_handler))
         .route("/api/config", get(get_config).post(update_config))
@@ -45,16 +66,15 @@ pub async fn start_server(state: AppState, port: u16) {
         .layer(middleware::from_fn(access_log_middleware))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
-        .await
-        .unwrap();
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
     println!(
         "{} {} Web server listening on http://0.0.0.0:{}",
         Local::now().format("%Y-%m-%d %H:%M:%S"),
         "[Init]".green(),
         port
     );
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
 async fn access_log_middleware(req: Request, next: Next) -> Response {
@@ -129,158 +149,93 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
 }
 
 async fn sse_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Sse<impl Stream<Item = Result<Event, axum::Error>>> {
-    let mut rx = state.log_tx.subscribe();
-    let recent_logs = state.recent_logs.read().await.clone();
-
+    let (history, mut rx) = state.logs.subscribe();
     let stream = async_stream::stream! {
-        // Send recent logs first, in reverse order (oldest to newest)
-        // so that frontend can prepend them one by one to keep the order correct
-        for log in recent_logs.iter().rev() {
-             if let Ok(json) = serde_json::to_string(log) {
-                yield Ok(Event::default().data(json));
+        for log in history {
+            if let Ok(event) = Event::default().json_data(log) {
+                yield Ok(event);
             }
         }
-
-        loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        yield Ok(Event::default().data(json));
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
+        // Reconnect and replay the bounded history if the client fell behind.
+        while let Ok(log) = rx.recv().await {
+            if let Ok(event) = Event::default().json_data(log) {
+                yield Ok(event);
             }
         }
     };
-
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-async fn get_config(State(state): State<AppState>) -> Json<AppConfig> {
-    let config = state.config_manager.config.read().await;
-    Json(config.clone())
+async fn get_config(State(state): State<Arc<AppState>>) -> Json<AppConfig> {
+    Json(state.scheduler.lock().unwrap().config().clone())
 }
 
 async fn update_config(
-    State(state): State<AppState>,
-    Json(new_config): Json<AppConfig>,
-) -> impl IntoResponse {
-    match state.config_manager.update(new_config).await {
-        Ok(_) => "Config updated",
-        Err(_) => "Failed to update config",
+    State(state): State<Arc<AppState>>,
+    Json(config): Json<AppConfig>,
+) -> Response {
+    if let Err(e) = config.validate() {
+        return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
+    }
+    // Finish the disk commit and publication together even if HTTP disconnects.
+    match tokio::task::spawn_blocking(move || state.save(config)).await {
+        Ok(Ok(())) => "Config updated".into_response(),
+        error => {
+            eprintln!("Failed to save configuration: {error:?}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to save configuration to disk",
+            )
+                .into_response()
+        }
     }
 }
 
 #[derive(Deserialize)]
 struct TestWebhookRequest {
     task: Task,
-    fake_ip: String,
+    fake_ip: Ipv6Addr,
+    #[serde(default)]
+    preview: bool,
 }
 
 async fn test_webhook(
-    State(_state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Json(req): Json<TestWebhookRequest>,
-) -> impl IntoResponse {
-    let ip = match Ipv6Addr::from_str(&req.fake_ip) {
-        Ok(ip) => ip,
-        Err(_) => return "Invalid IPv6 address".to_string(),
+) -> Response {
+    if let Err(e) = webhook::validate(&req.task) {
+        return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response();
+    }
+    let (combined, request) = match webhook::request(&state.client, &req.task, req.fake_ip, true) {
+        Ok(request) => request,
+        Err(e) => return (StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
     };
-
-    // Simulate the logic (duplicate from main logic, should be refactored to shared function)
-    let _ = u128::from_str_radix(&req.task.suffix.replace(":", ""), 16);
-    let _suffix_u128 = 0; // Placeholder
-
-    // Actually, let's use a helper function to combine IP.
-    let combined = combine_ip(ip, &req.task.suffix);
-
-    match combined {
-        Ok(combined_ip) => {
-            // Try sending the webhook (fire and forget or wait?)
-            // For test, we wait.
-            match send_webhook(&req.task, ip, combined_ip, Some(ip)).await {
-                Ok(status) => format!("Webhook sent! Status: {}", status),
-                Err(e) => format!("Webhook failed: {}", e),
-            }
-        }
-        Err(e) => format!("Error combining IP: {}", e),
+    if req.preview {
+        return Json(serde_json::json!({
+            "method":request.method().as_str(),
+            "target":request.url().origin().ascii_serialization(),
+            "combined_ip":combined,
+        }))
+        .into_response();
     }
-}
-
-pub fn combine_ip(original_ip: Ipv6Addr, suffix_str: &str) -> anyhow::Result<Ipv6Addr> {
-    // suffix_str e.g. "::1" or "0:0:0:0:0:0:0:1"
-    // If suffix starts with ::, it's relative?
-    // User said: "addr & /64_mask | suffix"
-
-    let original_u128 = u128::from(original_ip);
-    let mask: u128 = !((1u128 << 64) - 1); // Top 64 bits are 1s
-    let prefix = original_u128 & mask;
-
-    // Parse suffix.
-    // If user inputs "::1", Ipv6Addr::from_str("::1") gives 0...1.
-    // If user inputs "1234::1", it gives 1234...1.
-    // We strictly want the lower 64 bits from the suffix.
-    let suffix_addr = Ipv6Addr::from_str(suffix_str)?;
-    let suffix_u128 = u128::from(suffix_addr);
-
-    let combined_u128 = prefix | (suffix_u128 & !mask);
-
-    Ok(Ipv6Addr::from(combined_u128))
-}
-
-pub async fn send_webhook(
-    task: &Task,
-    original_ip: Ipv6Addr,
-    combined_ip: Ipv6Addr,
-    input_ip: Option<Ipv6Addr>,
-) -> anyhow::Result<u16> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("PrefixDDNS/", env!("CARGO_PKG_VERSION")))
-        .build()?;
-
-    let prefix_len = 64; // Hardcoded for now
-    let prefix = format!("{}/{}", original_ip, prefix_len); // Roughly
-
-    // Helper closure for replacement
-    let do_replace = |text: &str| -> String {
-        let mut s = text.to_string();
-        s = s.replace("{{combined_ip}}", &combined_ip.to_string());
-        s = s.replace("{{original_ip}}", &original_ip.to_string());
-        if let Some(input) = input_ip {
-            s = s.replace("{{input_ip}}", &input.to_string());
-        }
-        s = s.replace("{{prefix}}", &prefix);
-        s
-    };
-
-    let url = do_replace(&task.webhook_url);
-    let body = do_replace(&task.webhook_body.clone().unwrap_or_default());
-
-    let mut req_builder = match task.webhook_method.to_uppercase().as_str() {
-        "POST" => client.post(&url),
-        "PUT" => client.put(&url),
-        "PATCH" => client.patch(&url),
-        _ => client.get(&url),
-    };
-
-    for (k, v) in &task.webhook_headers {
-        req_builder = req_builder.header(k, v);
+    let gate = state
+        .scheduler
+        .lock()
+        .unwrap()
+        .gate(&req.task.id)
+        .unwrap_or_default();
+    let mut last_success = gate.lock().await;
+    *last_success = None;
+    match webhook::send(&state.client, request).await {
+        Ok(status) => format!("Webhook sent! Status: {status}").into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            format!("Webhook failed: {}", e.message),
+        )
+            .into_response(),
     }
-
-    if !body.is_empty() {
-        req_builder = req_builder.body(body);
-    }
-
-    let resp = req_builder.send().await?;
-    let status = resp.status().as_u16();
-
-    if !resp.status().is_success() {
-        anyhow::bail!("HTTP {}", status);
-    }
-
-    Ok(status)
 }
 
 #[derive(Deserialize)]
@@ -315,139 +270,52 @@ impl<T> ApiResponse<T> {
 }
 
 async fn trigger_task_handler(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     axum::extract::Path(task_name): axum::extract::Path<String>,
     Json(req): Json<TriggerRequest>,
-) -> impl IntoResponse {
-    let config = state.config_manager.config.read().await;
-    let task = config.tasks.iter().find(|t| t.name == task_name);
-
-    if let Some(task) = task {
+) -> Response {
+    let error = |status: StatusCode, message: &str| {
+        (status, Json(ApiResponse::<()>::error(message))).into_response()
+    };
+    let (task, gate) = {
+        let scheduler = state.scheduler.lock().unwrap();
+        let Some(task) = scheduler
+            .config()
+            .tasks
+            .iter()
+            .find(|t| t.name == task_name)
+        else {
+            return error(StatusCode::NOT_FOUND, "Task not found");
+        };
         if !task.allow_api_trigger {
-            return (
-                axum::http::StatusCode::FORBIDDEN,
-                Json(ApiResponse::<()>::error(
-                    "API trigger disabled for this task",
-                )),
-            )
-                .into_response();
+            return error(StatusCode::FORBIDDEN, "API trigger disabled for this task");
         }
+        (task.clone(), scheduler.gate(&task.id).unwrap())
+    };
+    let Ok(ip) = req.ip.parse() else {
+        return error(StatusCode::BAD_REQUEST, "Invalid IPv6 address");
+    };
 
-        let ip = match Ipv6Addr::from_str(&req.ip) {
-            Ok(ip) => ip,
-            Err(_) => {
-                return (
-                    axum::http::StatusCode::BAD_REQUEST,
-                    Json(ApiResponse::<()>::error("Invalid IPv6 address")),
-                )
-                    .into_response()
-            }
-        };
-
-        let combined = match combine_ip(ip, &task.suffix) {
-            Ok(c) => c,
-            Err(e) => {
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiResponse::<()>::error(&format!(
-                        "IP combination error: {}",
-                        e
-                    ))),
-                )
-                    .into_response()
-            }
-        };
-
-        let log_limit = config.log_limit;
-        let log_msg = format!("Task [{}]: Running for {}", task.name, ip);
-        log_to_web(
-            &state.log_tx,
-            &state.recent_logs,
-            "API",
-            "info",
-            &log_msg,
-            log_limit,
-        )
-        .await;
-
-        match send_webhook(task, ip, combined, Some(ip)).await {
-            Ok(status) => {
-                let success_msg = format!("Task [{}]: Success (HTTP {})", task.name, status);
-                log_to_web(
-                    &state.log_tx,
-                    &state.recent_logs,
-                    "API",
-                    "success",
-                    &success_msg,
-                    log_limit,
-                )
-                .await;
-                (
-                    axum::http::StatusCode::OK,
-                    Json(ApiResponse::<()>::success("Webhook triggered", None)),
-                )
-                    .into_response()
-            }
-            Err(e) => {
-                let err_msg = format!("Task [{}]: Failed: {}", task.name, e);
-                log_to_web(
-                    &state.log_tx,
-                    &state.recent_logs,
-                    "API",
-                    "error",
-                    &err_msg,
-                    log_limit,
-                )
-                .await;
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiResponse::<()>::error(&format!("Webhook failed: {}", e))),
-                )
-                    .into_response()
-            }
-        }
-    } else {
-        (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(ApiResponse::<()>::error("Task not found")),
-        )
-            .into_response()
+    let mut last_success = gate.lock().await;
+    if !state
+        .scheduler
+        .lock()
+        .unwrap()
+        .config()
+        .tasks
+        .contains(&task)
+    {
+        return error(StatusCode::CONFLICT, "Task changed while waiting");
+    }
+    *last_success = None;
+    match scheduler::execute(&state.client, &state.logs, &task, ip, "API", true).await {
+        Ok(_) => Json(ApiResponse::<()>::success("Webhook triggered", None)).into_response(),
+        Err(e) => error(
+            StatusCode::BAD_GATEWAY,
+            &format!("Webhook failed: {}", e.message),
+        ),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::str::FromStr;
-
-    #[test]
-    fn test_combine_ip_basic() {
-        let prefix = Ipv6Addr::from_str("2001:db8:1:1::100").unwrap();
-        let suffix = "::1";
-        let combined = combine_ip(prefix, suffix).unwrap();
-        assert_eq!(combined.to_string(), "2001:db8:1:1::1");
-    }
-
-    #[test]
-    fn test_combine_ip_complex_suffix() {
-        let prefix = Ipv6Addr::from_str("2001:db8:aaaa:bbbb::1").unwrap();
-        let suffix = "::dead:beef";
-        let combined = combine_ip(prefix, suffix).unwrap();
-        assert_eq!(combined.to_string(), "2001:db8:aaaa:bbbb::dead:beef");
-    }
-
-    #[test]
-    fn test_combine_ip_full_suffix() {
-        let prefix = Ipv6Addr::from_str("2001:db8::1").unwrap();
-        let suffix = "0:0:0:0:1:2:3:4";
-        let combined = combine_ip(prefix, suffix).unwrap();
-        assert_eq!(combined.to_string(), "2001:db8::1:2:3:4");
-    }
-
-    #[test]
-    fn test_combine_ip_invalid_suffix() {
-        let prefix = Ipv6Addr::from_str("2001:db8::1").unwrap();
-        let suffix = "invalid";
-        assert!(combine_ip(prefix, suffix).is_err());
-    }
-}
+mod tests;

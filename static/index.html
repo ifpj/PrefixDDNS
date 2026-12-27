@@ -6,7 +6,7 @@
     <title>PrefixDDNS Dashboard</title>
     <link rel="stylesheet" href="/css/style.css?v=11" />
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <script type="module" src="/js/app.js?v=11"></script>
+    <script type="module" src="/js/app.js?v=12"></script>
   </head>
   <body>
     <div class="app-layout">
@@ -21,7 +21,7 @@
           <div style="flex: 1"></div>
 
           <!-- Global Save Button -->
-          <button class="btn btn-primary btn-sm" id="global-save-btn">
+          <button class="btn btn-primary btn-sm" id="global-save-btn" disabled>
             <svg
               width="16"
               height="16"
@@ -54,6 +54,7 @@
                 <input
                   type="number"
                   id="setting-log-limit"
+                  min="0"
                   class="form-input form-input-sm"
                   style="width: 80px"
                   value="100"
@@ -86,7 +87,11 @@
                 >
                   <!-- Options populated by JS -->
                 </select>
-                <button class="btn btn-sm btn-primary" id="add-task-btn">
+                <button
+                  class="btn btn-sm btn-primary"
+                  id="add-task-btn"
+                  disabled
+                >
                   <svg
                     width="14"
                     height="14"
@@ -178,8 +183,6 @@
           <!-- Close X removed -->
         </div>
         <div class="modal-body">
-          <input type="hidden" id="modal-task-id" />
-
           <div class="flex flex-col gap-4">
             <!-- Top Row: Name & Suffix -->
             <div class="flex gap-4 items-end">
@@ -240,6 +243,17 @@
               </div>
             </div>
 
+            <label
+              class="form-label text-xs uppercase tracking-wide text-muted"
+            >
+              Retry temporary failures on automatic updates
+              <select id="modal-task-retry" class="form-select">
+                <option value="default">Default (GET and PUT only)</option>
+                <option value="true">On — safe to repeat this request</option>
+                <option value="false">Off</option>
+              </select>
+            </label>
+
             <!-- Headers & Body -->
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 h-full">
               <div class="form-group mb-0 flex flex-col">
@@ -296,7 +310,7 @@
                   d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
                 />
               </svg>
-              Test Run
+              Test Run…
             </button>
             <button
               class="btn btn-sm btn-ghost text-danger hover:bg-red-50"

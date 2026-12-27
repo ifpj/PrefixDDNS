@@ -4,22 +4,23 @@ PrefixDDNS 是一个基于 Rust 的工具，旨在监听 Linux 接口上的 IPv6
 
 ## 核心运行逻辑
 
-PrefixDDNS 的核心工作流程如下：
+### 地址选择与启动
 
-1.  **监听 (Monitor)**:
-    - 程序启动后，会通过 Netlink 协议（Linux 内核通信机制）监听网络接口的地址变化事件。
-    - 它专门过滤 IPv6 地址消息，忽略 Loopback、Multicast 和 Link-Local (`fe80::/10`) 地址。
-    - **启动时检测**: 如果配置了 `run_on_startup: true`，程序启动时会立即扫描当前已有的 IPv6 全局地址并触发任务。
+程序先订阅 Linux Netlink 的 IPv6 地址通知，再读取一次完整地址列表。新增、删除或地址状态变化都会触发重新选择。程序会合并积压的通知，监听器重连后也会重新扫描。
 
-2.  **处理 (Process)**:
-    - 当检测到一个新的有效 IPv6 地址（例如 `2001:db8::1234`）时，程序会遍历 `config.json` 中配置的所有任务 (`tasks`)。
-    - **地址组合**: 对于每个任务，程序提取检测到的 IPv6 地址的前 64 位（Prefix），并将其与任务配置中定义的后缀 (`suffix`) 组合，生成完整的目标 IPv6 地址。
-      - 例如：检测到 `2001:db8:1:1::abc`，任务后缀为 `::1`。
-      - 组合结果：`2001:db8:1:1::1`。
+- 可用 `-i eth0` 限制监听接口。程序忽略未指定、回环、组播、链路本地、正在检测地址冲突、检测失败和已弃用的地址。
+- 所有任务共用一个选中的 /64。相较于唯一本地地址（ULA），程序优先使用其他合格地址。优先级相同时尽量保留当前接口。该接口新出现的 /64 优先，其次保留当前 /64。其余并列情况按接口索引和地址数值从小到大选择。已有地址续期或同一前缀下新增临时地址不会反复触发任务。
+- `run_on_startup` 默认为 `false`，首次扫描只建立基线。设为 `true` 时，对选中前缀执行一次已启用的任务。若启动时没有可用地址，第一次获得可用地址就会触发更新。
 
-3.  **触发 (Trigger)**:
-    - 程序使用组合后的 IP 地址，按照任务配置的 Webhook URL、Method、Headers 和 Body 发送 HTTP 请求。
-    - 支持在 URL 和 Body 中使用变量替换（见下文）。
+### 任务执行和重试
+
+程序将选中地址的高 64 位与任务后缀的低 64 位拼接。例如，检测到 `2001:db8:1:1::abc`，后缀为 `::1`，则结果是 `2001:db8:1:1::1`。
+
+- 不同任务可以并行。同一任务按 ID 串行发送请求，执行期间的多次自动更新只保留最新目标。手动触发也会等待同一任务正在进行的请求完成。
+- 选中前缀变化时执行已启用的任务。保存配置后，新增、重新启用或修改了后缀、URL、方法、请求头、正文的已启用任务会同步当前地址。仅改日志上限、任务名或手动触发开关不会重发。
+- 可选字段 `retry_on_failure` 控制自动更新的重试。省略时 GET、PUT 默认开启，POST、PATCH 默认关闭。仅为可安全重复的请求开启重试。手动触发和测试只发送一次。
+- 连接超时为 5 秒，请求总超时为 20 秒。对网络错误、超时、HTTP 408、429 和 5xx，开启重试的任务从 2 秒开始指数退避，最长间隔 5 分钟。目标变更会取代旧重试。禁用、删除任务或失去可用地址会停止后续自动发送，已发出的请求无法撤回。
+- 重试状态保存在内存中。需要重启后主动同步时，请开启 `run_on_startup`。
 
 ## 前后端交互逻辑 (Frontend-Backend Interaction)
 
@@ -41,7 +42,7 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
 
 ### 2. API 接口 (API Endpoints)
 
-所有 API 均返回 JSON 格式数据。
+配置读取、手动触发和测试预览返回 JSON。保存配置和真实测试的响应为文本，请根据 HTTP 状态码判断是否成功。
 
 #### 获取配置 (Get Configuration)
 
@@ -65,6 +66,7 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
         },
         "webhook_body": "{\"content\": \"{{combined_ip}}\", ...}",
         "enabled": true,
+        "retry_on_failure": true,
         "allow_api_trigger": true
       }
     ]
@@ -75,25 +77,27 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
 
 - **URL**: `POST /api/config`
 - **描述**: 更新配置并保存到磁盘 (`config.json`)。
-- **请求体**: 发送完整的配置对象（同 GET 响应结构）。
+- **请求体**: 发送完整的配置对象（同 GET 响应结构）。任务的 `id` 和 `name` 各自必须非空且唯一，`suffix` 必须是可解析的 IPv6 地址。支持 GET、PUT、POST、PATCH 和 HTTP(S) URL。
+- **保存行为**: 校验成功后先写同目录临时文件并原子替换，再切换运行配置。校验失败返回 HTTP 400，写盘失败返回 HTTP 500，均保留原运行配置。目录须可写。启动时仅文件不存在会使用空配置，已有配置不可读、格式错误或未通过校验时会明确报错并退出。
 
 #### 测试 Webhook (Test Webhook)
 
 - **URL**: `POST /api/test-webhook`
-- **描述**: 不保存配置，直接使用请求中的参数进行一次 Webhook 发送测试。
+- **描述**: 不保存配置。设为 `"preview": true` 时只预览。省略或设为 `false` 会向目标发送真实请求，可能覆盖现有 DNS 记录。页面会在发送前显示目标站点、方法和示例组合地址并请求确认。
 - **请求体**:
   ```json
   {
     "task": { ...Task对象... },
-    "fake_ip": "2001:db8::1" // 模拟检测到的 IP
+    "fake_ip": "2001:db8::1", // 模拟检测到的 IP
+    "preview": true
   }
   ```
-- **响应**: 纯文本字符串，指示成功或失败信息。
+- **响应**: 预览返回 JSON，包含 `method`、`target` 和 `combined_ip`。真实发送返回文本，参数错误返回 4xx，远端请求失败返回 HTTP 502。
 
 #### 手动触发任务 (Manual Trigger)
 
 - **URL**: `POST /api/trigger/:task_name`
-- **描述**: 手动触发已存在的任务。任务必须开启 `allow_api_trigger`。
+- **描述**: 手动触发已存在的任务。任务必须开启 `allow_api_trigger`。`enabled` 只控制自动执行。
 - **请求体**:
   ```json
   {
@@ -104,8 +108,7 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
   ```json
   {
     "status": "success", // 或 "error"
-    "message": "Webhook triggered",
-    "data": null
+    "message": "Webhook triggered"
   }
   ```
 
@@ -116,7 +119,7 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
 - **URL**: `GET /events`
 - **协议**: EventSource
 - **数据格式**: 每条消息的 `data` 字段为一个 JSON 对象。
-- **逻辑**: 连接建立时，服务器会首先发送最近的 `log_limit` 条历史日志（顺序可能为倒序，前端需处理），随后推送实时产生的新日志。
+- **逻辑**: 连接建立时，服务器会首先发送最近的 `log_limit` 条历史日志（从旧到新），随后推送实时产生的新日志。
 
 **日志对象结构**:
 
@@ -135,7 +138,7 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
 - `{{combined_ip}}`: 组合后的完整 IPv6 地址（前缀 + 后缀）。
 - `{{prefix}}`: 检测到的前缀（格式如 `2001:db8::/64`）。
 - `{{original_ip}}`: 接口上检测到的原始 IPv6 地址。
-- `{{input_ip}}`: (仅手动触发时) 输入的 IP 地址。
+- `{{input_ip}}`: 手动触发时输入的地址或测试时指定的 `fake_ip`。
 
 ## 安装与运行
 
@@ -146,8 +149,8 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
 1.  **构建镜像**:
 
     ```bash
-    # 需要先编译二进制文件 (参考下文 Make 命令)
-    make x86_64 # 或 make aarch64
+    # 使用 BuildKit，只需准备目标架构的二进制文件
+    make x86_64 # ARM64 主机使用 make aarch64
     docker build -t prefixddns .
     ```
 
@@ -205,9 +208,11 @@ PrefixDDNS 内置了一个 Web 服务器（基于 Axum），用于提供仪表�
 - `src/`: Rust 源代码
   - `main.rs`: 主程序入口
   - `netlink.rs`: 网络监听模块
+  - `scheduler.rs`: 任务调度与重试
+  - `webhook.rs`: 地址拼接、模板渲染与请求发送
   - `web.rs`: Web 服务器与 API 实现
   - `config.rs`: 配置管理
   - `logging.rs`: 日志处理模块
 - `static/`: 前端静态资源 (HTML/CSS/JS)
-- `config.json`: 配置文件 (运行时生成)
+- `config.json`: 配置文件 (首次保存时生成)
 - `Makefile`: 交叉编译脚本

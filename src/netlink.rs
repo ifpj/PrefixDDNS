@@ -1,162 +1,178 @@
+use crate::webhook::prefix;
 use anyhow::Result;
-use chrono::Local;
-use colored::Colorize;
-use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
+use futures::{FutureExt, TryStreamExt};
 use netlink_packet_route::{
     address::{AddressAttribute, AddressHeaderFlag, AddressMessage},
-    AddressFamily, RouteNetlinkMessage,
+    AddressFamily,
 };
 use netlink_sys::{AsyncSocket, AsyncSocketExt, SocketAddr, TokioSocket};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv6Addr};
-use tokio::sync::broadcast;
 
+#[derive(Clone, Copy, Debug)]
+struct Address {
+    index: u32,
+    ip: Ipv6Addr,
+}
+
+impl Address {
+    fn key(self) -> (u32, Ipv6Addr) {
+        (self.index, prefix(self.ip))
+    }
+
+    fn extract(msg: AddressMessage, interface: Option<u32>) -> Option<Self> {
+        let index = msg.header.index;
+        if msg.header.family != AddressFamily::Inet6
+            || interface.is_some_and(|i| i != index)
+            || msg.header.flags.iter().any(|flag| {
+                matches!(
+                    flag,
+                    AddressHeaderFlag::Tentative
+                        | AddressHeaderFlag::Deprecated
+                        | AddressHeaderFlag::Dadfailed
+                )
+            })
+        {
+            return None;
+        }
+        let ip = msg
+            .attributes
+            .into_iter()
+            .find_map(|attribute| match attribute {
+                AddressAttribute::Address(IpAddr::V6(ip)) => Some(ip),
+                _ => None,
+            })?;
+        if ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || ip.is_unicast_link_local()
+        {
+            return None;
+        }
+        Some(Self { index, ip })
+    }
+}
+
+#[derive(Default)]
 pub struct NetlinkMonitor {
-    tx: broadcast::Sender<Ipv6Addr>,
-    run_on_startup: bool,
-    interface_index: Option<u32>,
+    known: HashSet<(u32, Ipv6Addr)>,
+    selected: Option<(u32, Ipv6Addr)>,
 }
 
 impl NetlinkMonitor {
-    pub fn new(
-        tx: broadcast::Sender<Ipv6Addr>,
-        _run_on_startup: bool,
-        interface_index: Option<u32>,
-    ) -> Self {
-        Self {
-            tx,
-            run_on_startup: true,
-            interface_index,
-        } // Force run_on_startup to true
+    fn select(&mut self, addresses: &[Address]) -> Option<Ipv6Addr> {
+        // Prefer public addresses and keep the active interface. A newly added
+        // prefix on that interface wins during renumbering, but renewals do not.
+        let best = addresses.iter().min_by_key(|addr| {
+            let key = addr.key();
+            (
+                addr.ip.is_unique_local(),
+                self.selected.is_some_and(|(idx, _)| idx != addr.index),
+                self.known.contains(&key),
+                self.selected != Some(key),
+                addr.index,
+                addr.ip,
+            )
+        });
+        self.known = addresses.iter().map(|addr| addr.key()).collect();
+        self.selected = best.map(|addr| addr.key());
+        best.map(|addr| addr.ip)
     }
 
-    pub async fn run(&self) -> Result<()> {
-        // NETLINK_ROUTE is 0
+    async fn snapshot(interface: Option<u32>) -> Result<Vec<Address>> {
+        let (connection, handle, _) = rtnetlink::new_connection()?;
+        tokio::spawn(connection);
+        let mut stream = handle.address().get().execute();
+        let mut addresses = Vec::new();
+        while let Some(msg) = stream.try_next().await? {
+            if let Some(addr) = Address::extract(msg, interface) {
+                addresses.push(addr);
+            }
+        }
+        Ok(addresses)
+    }
+
+    pub async fn run(
+        &mut self,
+        interface: Option<u32>,
+        mut observe: impl FnMut(Option<Ipv6Addr>),
+    ) -> Result<()> {
         let mut socket = TokioSocket::new(0)?;
-
-        // RTMGRP_IPV6_IFADDR = 0x100
-        let addr = SocketAddr::new(0, 0x100);
-        socket.socket_mut().bind(&addr)?;
-
-        println!(
-            "{} {} Netlink monitor started, listening for IPv6 changes...",
-            Local::now().format("%Y-%m-%d %H:%M:%S"),
-            "[Init]".green()
-        );
-
-        // If configured, fetch existing addresses immediately
-        if self.run_on_startup {
-            self.fetch_existing_addresses().await?;
-        }
-
-        let mut buf = vec![0u8; 8192];
-
+        // Subscribe to RTMGRP_IPV6_IFADDR before the first snapshot so changes
+        // concurrent with the dump will cause another reconciliation.
+        socket.socket_mut().bind(&SocketAddr::new(0, 0x100))?;
         loop {
-            // recv_from appends to buf
-            socket.recv_from(&mut buf).await?;
-            let len = buf.len();
-            let mut offset = 0;
+            let addresses = Self::snapshot(interface).await?;
+            observe(self.select(&addresses));
 
-            while offset < len {
-                let bytes = &buf[offset..len];
-                if bytes.len() < 4 {
-                    break;
+            // Notifications are invalidations, including removals and flag changes.
+            // Drain a bounded burst before reading the latest state from the kernel.
+            socket.recv_from_full().await?;
+            for _ in 0..255 {
+                match socket.recv_from_full().now_or_never() {
+                    Some(result) => {
+                        result?;
+                    }
+                    None => break,
                 }
-
-                let msg = match <NetlinkMessage<RouteNetlinkMessage>>::deserialize(bytes) {
-                    Ok(m) => m,
-                    Err(_) => break,
-                };
-
-                let msg_len = msg.header.length as usize;
-                if msg_len == 0 || msg_len > bytes.len() {
-                    break;
-                }
-
-                if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewAddress(addr_msg)) =
-                    msg.payload
-                {
-                    self.process_message(addr_msg);
-                }
-
-                offset += msg_len;
             }
-            buf.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn address(index: u32, ip: &str) -> Address {
+        Address {
+            index,
+            ip: ip.parse().unwrap(),
         }
     }
 
-    pub async fn get_current_ipv6(interface_index: Option<u32>) -> Result<Option<Ipv6Addr>> {
-        let (connection, handle, _) = rtnetlink::new_connection()?;
-        tokio::spawn(connection);
-
-        let mut links = handle.address().get().execute();
-        use futures::stream::TryStreamExt;
-
-        while let Some(msg) = links.try_next().await.unwrap_or(None) {
-            if let Some(addr) = Self::extract_ipv6_from_message(msg, interface_index) {
-                return Ok(Some(addr));
-            }
-        }
-        Ok(None)
+    #[test]
+    fn renewals_do_not_change_selection_but_new_prefix_and_removal_do() {
+        let mut monitor = NetlinkMonitor::default();
+        let a = address(1, "2001:db8:a::1");
+        let b = address(1, "2001:db8:b::1");
+        let c = address(1, "2001:db8:c::1");
+        let b2 = address(1, "2001:db8:b::2");
+        let other = address(2, "2001:db8:1::1");
+        assert_eq!(monitor.select(&[b, a]), Some(a.ip));
+        assert_eq!(monitor.select(&[a, b, b2, other]), Some(a.ip));
+        assert_eq!(monitor.select(&[b, c, a, other]), Some(c.ip));
+        assert_eq!(monitor.select(&[other, a, c, b]), Some(c.ip));
+        assert_eq!(monitor.select(&[a, b, other]), Some(a.ip));
+        assert_eq!(monitor.select(&[other]), Some(other.ip));
+        assert_eq!(monitor.select(&[]), None);
     }
 
-    async fn fetch_existing_addresses(&self) -> Result<()> {
-        let (connection, handle, _) = rtnetlink::new_connection()?;
-        tokio::spawn(connection);
-
-        let mut links = handle.address().get().execute();
-        use futures::stream::TryStreamExt;
-
-        while let Some(msg) = links.try_next().await.unwrap_or(None) {
-            self.process_message(msg);
-        }
-        Ok(())
+    #[test]
+    fn prefer_global_over_local_addresses() {
+        let mut monitor = NetlinkMonitor::default();
+        let local = address(1, "fd12:3456::1");
+        let global = address(2, "2001:db8::1");
+        assert_eq!(monitor.select(&[local]), Some(local.ip));
+        assert_eq!(monitor.select(&[local, global]), Some(global.ip));
     }
 
-    fn process_message(&self, msg: AddressMessage) {
-        if let Some(addr) = Self::extract_ipv6_from_message(msg, self.interface_index) {
-            let _ = self.tx.send(addr);
+    #[test]
+    fn only_usable_addresses_on_the_selected_interface_qualify() {
+        let mut msg = AddressMessage::default();
+        msg.header.index = 4;
+        msg.header.family = AddressFamily::Inet6;
+        msg.attributes
+            .push(AddressAttribute::Address("2001:db8::1".parse().unwrap()));
+        assert!(Address::extract(msg.clone(), Some(4)).is_some());
+        assert!(Address::extract(msg.clone(), Some(5)).is_none());
+        for flag in [
+            AddressHeaderFlag::Tentative,
+            AddressHeaderFlag::Deprecated,
+            AddressHeaderFlag::Dadfailed,
+        ] {
+            msg.header.flags = vec![flag];
+            assert!(Address::extract(msg.clone(), None).is_none());
         }
-    }
-
-    fn extract_ipv6_from_message(
-        msg: AddressMessage,
-        interface_index: Option<u32>,
-    ) -> Option<Ipv6Addr> {
-        if msg.header.family != AddressFamily::Inet6 {
-            return None;
-        }
-
-        if let Some(index) = interface_index {
-            if msg.header.index != index {
-                return None;
-            }
-        }
-
-        // Ignore tentative addresses (Duplicate Address Detection in progress)
-        if msg.header.flags.contains(&AddressHeaderFlag::Tentative) {
-            return None;
-        }
-
-        // Ignore deprecated addresses (Address is no longer preferred)
-        if msg.header.flags.contains(&AddressHeaderFlag::Deprecated) {
-            return None;
-        }
-
-        let mut ipv6_addr = None;
-
-        for attr in msg.attributes {
-            if let AddressAttribute::Address(IpAddr::V6(addr)) = attr {
-                ipv6_addr = Some(addr);
-            }
-        }
-
-        if let Some(addr) = ipv6_addr {
-            if addr.is_loopback() || addr.is_multicast() || (addr.segments()[0] & 0xffc0) == 0xfe80
-            {
-                return None;
-            }
-            return Some(addr);
-        }
-        None
     }
 }
